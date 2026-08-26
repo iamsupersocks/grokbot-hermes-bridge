@@ -31,6 +31,7 @@ PLACEHOLDER_OWNER_CODES = {
     "<64-random-hex-characters>",
 }
 PUBLIC_BASE_PREFIX = "https://"
+EXAMPLE_HOST = "mcp.example.com"
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ def check_env_file(root: Path) -> list[Check]:
         public_base.startswith(PUBLIC_BASE_PREFIX)
         and parsed.scheme == "https"
         and bool(parsed.hostname)
+        and parsed.hostname != EXAMPLE_HOST
         and parsed.path in {"", "/"}
         and not parsed.username
         and not parsed.password
@@ -111,6 +113,26 @@ def check_env_file(root: Path) -> list[Check]:
             "public base uses https without a path" if public_ok else "public base must be an https origin",
         )
     )
+
+    hermes_bin = Path(values.get("HERMES_BRIDGE_HERMES_BIN", "")).expanduser()
+    bin_ok = hermes_bin.is_file() and bool(hermes_bin.stat().st_mode & stat.S_IXUSR)
+    checks.append(
+        Check(
+            "hermes-bin",
+            bin_ok,
+            "Hermes executable is ready" if bin_ok else "set an existing executable Hermes path",
+        )
+    )
+
+    hermes_home = Path(values.get("HERMES_BRIDGE_HERMES_HOME", "")).expanduser()
+    home_ok = hermes_home.is_dir()
+    checks.append(
+        Check(
+            "hermes-home",
+            home_ok,
+            "Hermes home is ready" if home_ok else "set an existing Hermes home directory",
+        )
+    )
     return checks
 
 
@@ -120,7 +142,9 @@ def _mcp_entry_checks(path: Path, label: str) -> list[Check]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         server = data["mcpServers"]["hermes-bridge"]
-        validate_endpoint(str(server["url"]))
+        endpoint = validate_endpoint(str(server["url"]))
+        if urlsplit(endpoint).hostname == EXAMPLE_HOST:
+            raise ValueError("placeholder endpoint")
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return [Check(f"{label}-url", False, f"{label} endpoint is not a public https /mcp URL")]
     checks = [Check(f"{label}-url", True, f"{label} endpoint is https /mcp")]

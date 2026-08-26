@@ -104,7 +104,10 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
             env_path = target / ".env.local"
-            env_path.write_text("HERMES_BRIDGE_SECRET=keep-this-existing-owner-code-value\n", encoding="utf-8")
+            env_path.write_text(
+                "HERMES_BRIDGE_SECRET=keep-this-existing-owner-code-value\n",  # pragma: allowlist secret
+                encoding="utf-8",
+            )
             os.chmod(env_path, 0o644)
             result = _run(
                 [

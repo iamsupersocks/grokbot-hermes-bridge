@@ -1,7 +1,7 @@
 # Assets
 
-`bridge-overview.png` is the path referenced by `docs/TUTORIAL.md`. Codex
-generates that image separately with ImageGen. This folder is only the
-stable path for that later deliverable.
+`bridge-overview.jpg` is the fictional architecture illustration used by the
+README and tutorial. Codex generated it with ImageGen for this repository.
 
-Do not commit a placeholder, screenshot, or operator-specific picture.
+It contains no screenshot, real logo, hostname, account, message, token,
+private address, or operator-specific data.

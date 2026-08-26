@@ -4,9 +4,10 @@ This walkthrough stays on the local clone. It uses `mcp.example.com` as the
 only hostname. Replace that placeholder later on your machine; do not commit a
 live domain, owner code, or Hermes path.
 
-The architecture sketch is `assets/bridge-overview.png`. Codex generates that
-image with ImageGen in a separate step; this tutorial only references the
-path and does not ship a placeholder picture.
+The architecture sketch below is fictional and contains no operator data.
+It was generated with ImageGen specifically for this public repository.
+
+![GrokBot to Hermes bridge overview](../assets/bridge-overview.jpg)
 
 ## 1. Prerequisites
 
@@ -19,7 +20,13 @@ You do not need `sudo`. You should not pipe a remote script into a shell.
 
 ## 2. Run the installer
 
-From the repository root:
+Clone and launch the guided installer in one command:
+
+```bash
+git clone https://github.com/iamsupersocks/grokbot-hermes-bridge.git && cd grokbot-hermes-bridge && ./scripts/install.sh
+```
+
+If the repository is already cloned:
 
 ```bash
 ./scripts/install.sh
@@ -64,9 +71,10 @@ python3 scripts/doctor.py
 ```
 
 Doctor reports pass/fail checks and an exit code. It looks for Python 3.11+,
-the local venv, a mode-`600` `.env.local`, an HTTPS public base, and MCP
-configs whose `/mcp` URL has no `headers` block. It does not print secret
-values.
+the local venv, a mode-`600` `.env.local`, a real HTTPS public base, valid
+Hermes executable/home paths, and MCP configs whose `/mcp` URL has no
+`headers` block. The example hostname deliberately fails until replaced. It
+does not print secret values.
 
 ## 4. Finish the local environment file
 

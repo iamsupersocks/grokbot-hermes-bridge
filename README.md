@@ -7,9 +7,17 @@ on your machine and produces the answer.
 The repository is operator-agnostic: it contains no live endpoint, token,
 hostname, private address, user path, account handle, or conversation.
 
+![GrokBot to Hermes bridge overview](assets/bridge-overview.jpg)
+
 ## Quick start
 
-Linux or macOS, from a clone of this repository:
+Linux or macOS, in one auditable command:
+
+```bash
+git clone https://github.com/iamsupersocks/grokbot-hermes-bridge.git && cd grokbot-hermes-bridge && ./scripts/install.sh
+```
+
+Already cloned:
 
 ```bash
 ./scripts/install.sh
@@ -28,7 +36,9 @@ available for review and tests:
 
 Then fill the remaining local paths in `.env.local` (mode 600, never commit
 it). The owner code is generated on disk; do not paste it into chat. See
-`docs/TUTORIAL.md` for the full walkthrough.
+[`docs/TUTORIAL.md`](docs/TUTORIAL.md) for the illustrated walkthrough.
+Doctor deliberately stays red while the example hostname or Hermes paths are
+still placeholders.
 
 ## How it works
 

@@ -13,16 +13,22 @@ ROOT = Path(__file__).resolve().parents[1]
 OWNER = "this-is-a-test-owner-code-with-more-than-32-chars"
 
 
-def _write_env(root: Path, *, owner: str = OWNER, public_base: str = "https://mcp.example.com") -> Path:
+def _write_env(root: Path, *, owner: str = OWNER, public_base: str = "https://gateway.public.test") -> Path:
+    hermes_bin = root / "bin" / "hermes"
+    hermes_bin.parent.mkdir(parents=True, exist_ok=True)
+    hermes_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(hermes_bin, 0o700)
+    hermes_home = root / "hermes-home"
+    hermes_home.mkdir(exist_ok=True)
     path = root / ".env.local"
     path.write_text(
         "\n".join(
             [
                 f"HERMES_BRIDGE_SECRET={owner}",
                 f"HERMES_BRIDGE_PUBLIC_BASE_URL={public_base}",
-                "HERMES_BRIDGE_ALLOWED_HOSTS=localhost,127.0.0.1,mcp.example.com",
-                "HERMES_BRIDGE_HERMES_BIN=/absolute/path/to/hermes",
-                "HERMES_BRIDGE_HERMES_HOME=/absolute/path/to/hermes-home",
+                "HERMES_BRIDGE_ALLOWED_HOSTS=localhost,127.0.0.1,gateway.public.test",
+                f"HERMES_BRIDGE_HERMES_BIN={hermes_bin}",
+                f"HERMES_BRIDGE_HERMES_HOME={hermes_home}",
                 "",
             ]
         ),
@@ -49,19 +55,21 @@ class DoctorTests(unittest.TestCase):
             root = Path(tmp)
             _write_venv(root)
             _write_env(root)
-            configure(root, "https://mcp.example.com/mcp")
+            configure(root, "https://gateway.public.test/mcp")
             names = _by_name(run_checks(root))
             self.assertTrue(names["venv"].ok)
             self.assertTrue(names["env-mode"].ok)
             self.assertTrue(names["owner-code"].ok)
             self.assertTrue(names["public-base"].ok)
+            self.assertTrue(names["hermes-bin"].ok)
+            self.assertTrue(names["hermes-home"].ok)
             self.assertTrue(names["mcp.json-url"].ok)
             self.assertTrue(names["mcp.json-headers"].ok)
 
     def test_missing_env_and_headers_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            configure(root, "https://mcp.example.com/mcp")
+            configure(root, "https://gateway.public.test/mcp")
             data = json.loads((root / "mcp.json").read_text(encoding="utf-8"))
             data["mcpServers"]["hermes-bridge"]["headers"] = {"Authorization": "Bearer unused"}
             (root / "mcp.json").write_text(json.dumps(data), encoding="utf-8")
@@ -76,17 +84,27 @@ class DoctorTests(unittest.TestCase):
             _write_venv(root)
             path = _write_env(root, owner="<generate-a-unique-random-owner-code>")
             os.chmod(path, 0o644)
-            configure(root, "https://mcp.example.com/mcp")
+            configure(root, "https://gateway.public.test/mcp")
             names = _by_name(run_checks(root))
             self.assertFalse(names["env-mode"].ok)
             self.assertFalse(names["owner-code"].ok)
+
+    def test_example_endpoint_is_not_reported_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_venv(root)
+            _write_env(root, public_base="https://mcp.example.com")
+            configure(root, "https://mcp.example.com/mcp")
+            names = _by_name(run_checks(root))
+            self.assertFalse(names["public-base"].ok)
+            self.assertFalse(names["mcp.json-url"].ok)
 
     def test_main_does_not_print_owner_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_venv(root)
             _write_env(root)
-            configure(root, "https://mcp.example.com/mcp")
+            configure(root, "https://gateway.public.test/mcp")
             from io import StringIO
             from contextlib import redirect_stdout
 
@@ -102,7 +120,7 @@ class DoctorTests(unittest.TestCase):
         tutorial = (ROOT / "docs" / "TUTORIAL.md").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertLess(readme.index("## Quick start"), readme.index("## How it works"))
-        self.assertIn("assets/bridge-overview.png", tutorial)
+        self.assertIn("assets/bridge-overview.jpg", tutorial)
         self.assertIn("ImageGen", tutorial)
         for text in (tutorial, readme):
             self.assertIn("PKCE", text)
