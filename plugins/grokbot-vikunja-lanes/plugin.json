@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "grokbot-vikunja-lanes",
   "version": "0.1.0",
-  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a self-hosted MCP OAuth gateway.",
+  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a local MCP stdio server.",
   "license": "MIT",
   "keywords": ["vikunja", "mcp", "grok", "lanes"],
   "author": {

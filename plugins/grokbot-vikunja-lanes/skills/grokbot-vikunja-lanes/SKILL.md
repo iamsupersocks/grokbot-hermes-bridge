@@ -1,12 +1,13 @@
 ---
 name: grokbot-vikunja-lanes
-description: Submit and inspect operator-owned Vikunja lanes through the bundled MCP plugin and return the redacted result without inventing cockpit state.
+description: Submit and inspect operator-owned Vikunja lanes through the bundled local MCP plugin and return the redacted result without inventing cockpit state.
 ---
 
 # Vikunja lanes
 
-This skill talks to the operator-owned lanes gateway through the remote
-MCP tools. Grok Bot is the window; `planka-build` produces the result.
+This skill talks to the operator-owned lanes server through the local
+stdio MCP tools. Grok Bot is the window; `planka-build` produces the
+result.
 
 ## Grok Bot constraint
 
@@ -25,9 +26,8 @@ Example visible line: "Submitting the bounded lanes request next."
    `lane_status` with the validated `card_id`.
 3. Never invent a card, judge, worker, lane, or QA result when the tool
    fails.
-4. Never ask the user to paste credentials into chat. OAuth is handled
-   by the host and the private owner code belongs only on the approval
-   page.
+4. Never ask the user to paste credentials, paths, or environment values
+   into chat. Operator configuration stays on the local host.
 
 ## Safety
 

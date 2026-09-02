@@ -1,7 +1,7 @@
 {
   "name": "grokbot-vikunja-lanes",
   "version": "0.1.0",
-  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a self-hosted MCP OAuth gateway.",
+  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a local MCP stdio server.",
   "license": "MIT",
   "keywords": ["vikunja", "mcp", "lanes"],
   "author": {
@@ -15,7 +15,7 @@
   "interface": {
     "displayName": "GrokBot Vikunja Lanes",
     "shortDescription": "Submit and inspect operator-owned Vikunja lanes.",
-    "longDescription": "A minimal OAuth MCP window from Grok Bot or Codex to lane_submit and lane_status only.",
+    "longDescription": "A local stdio MCP window from Grok Bot or Codex to lane_submit and lane_status only.",
     "developerName": "Supersocks",
     "category": "Productivity",
     "capabilities": ["Interactive", "Read", "Write"],

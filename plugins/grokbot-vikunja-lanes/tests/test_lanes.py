@@ -85,6 +85,8 @@ def _restart(service: LaneService, runner, state_file: str) -> LaneService:
         projects=[PROJECT],
         project_titles=service.project_titles,
         repos=service.repos,
+        local_repos=service.local_repos,
+        cockpit_repos=service.cockpit_repos,
         runner=runner,
         state_file=state_file,
     )
@@ -282,6 +284,65 @@ class ConfigParseTests(unittest.TestCase):
             other.mkdir()
             self.assertEqual(doctor_repo(str(other)), "repo_unhealthy")
             self.assertEqual(doctor_repo("relative/repo"), "repo_unhealthy")
+
+    def test_submit_verifies_local_path_and_sends_cockpit_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = _git_repo(root)
+            cockpit = "/absolute/path/to/cockpit-repo"
+            wrapper = FakeWrapper()
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(local)},
+                cockpit_repos={REPO_ID: cockpit},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+            self.assertTrue(result["ok"])
+            open_argv, worker_argv = wrapper.calls
+            self.assertEqual(open_argv[open_argv.index("--repo") + 1], cockpit)
+            self.assertEqual(worker_argv[worker_argv.index("--repo") + 1], cockpit)
+            self.assertNotIn(str(local), open_argv)
+            self.assertNotIn(str(local), worker_argv)
+
+    def test_submit_rejects_repo_missing_from_one_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = _git_repo(root)
+            wrapper = FakeWrapper()
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(local)},
+                cockpit_repos={"other-repo": "/absolute/path/to/cockpit-repo"},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "repo_not_allowed")
+            self.assertEqual(wrapper.calls, [])
+
+    def test_unhealthy_local_checkout_is_not_rescued_by_cockpit_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "not-git"
+            local.mkdir()
+            wrapper = FakeWrapper()
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(local)},
+                cockpit_repos={REPO_ID: "/absolute/path/to/cockpit-repo"},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "repo_unhealthy")
+            self.assertEqual(wrapper.calls, [])
 
 
 class SubmitTests(unittest.TestCase):
@@ -568,6 +629,63 @@ class SubmitTests(unittest.TestCase):
             self.assertEqual(wrapper2.calls, [])
             self.assertEqual(os.stat(state_file).st_mode & 0o777, 0o600)
             self.assertNotIn(state_file, json.dumps(r2))
+
+    def test_doctors_local_path_and_sends_cockpit_path(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local = _git_repo(root)
+            cockpit = "/absolute/path/to/cockpit-repo"
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(local)},
+                cockpit_repos={REPO_ID: cockpit},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+            dumped = json.dumps(result)
+            self.assertTrue(result["ok"])
+            open_argv = wrapper.calls[0]
+            worker_argv = wrapper.calls[1]
+            self.assertEqual(open_argv[open_argv.index("--repo") + 1], cockpit)
+            self.assertEqual(worker_argv[worker_argv.index("--repo") + 1], cockpit)
+            self.assertNotIn(str(local), open_argv)
+            self.assertNotIn(cockpit, dumped)
+            self.assertNotIn(str(local), dumped)
+
+    def test_local_unhealthy_does_not_call_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(root / "missing")},
+                cockpit_repos={REPO_ID: str(_git_repo(root))},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+        self.assertEqual(result["error"], "repo_unhealthy")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_repo_missing_from_one_allowlist_is_rejected(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                local_repos={REPO_ID: str(_git_repo(root))},
+                cockpit_repos={"other-repo": "/absolute/path/to/cockpit-repo"},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+        self.assertEqual(result["error"], "repo_not_allowed")
+        self.assertEqual(wrapper.calls, [])
 
     def test_unhealthy_repo_does_not_call_wrapper(self) -> None:
         wrapper = FakeWrapper()

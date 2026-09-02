@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "grokbot-vikunja-lanes": {
-      "type": "http",
-      "url": "https://mcp.example.com/mcp",
+      "type": "stdio",
+      "command": "python3",
+      "args": ["-m", "lanes_gateway.mcp"],
       "tool_timeout_sec": 240
     }
   }

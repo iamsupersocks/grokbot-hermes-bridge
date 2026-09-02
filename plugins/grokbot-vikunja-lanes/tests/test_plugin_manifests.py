@@ -48,14 +48,18 @@ class PluginManifestTests(unittest.TestCase):
         self.assertEqual(data["mcpServers"], "./.mcp.json")
         self.assertEqual(data["skills"], "./skills/")
 
-    def test_mcp_entrypoints_use_oauth_discovery_without_static_header(self) -> None:
+    def test_mcp_entrypoints_are_generic_local_stdio(self) -> None:
         for relpath in ("mcp.json", ".mcp.json"):
             with self.subTest(relpath=relpath):
                 data = _load(relpath)
                 server = data["mcpServers"]["grokbot-vikunja-lanes"]
-                self.assertEqual(server["type"], "http")
-                self.assertEqual(server["url"], "https://mcp.example.com/mcp")
+                self.assertEqual(server["type"], "stdio")
+                self.assertEqual(server["command"], "python3")
+                self.assertEqual(server["args"], ["-m", "lanes_gateway.mcp"])
+                self.assertNotIn("url", server)
                 self.assertNotIn("headers", server)
+                self.assertNotIn("env", server)
+                self.assertNotIn("cwd", server)
 
     def test_required_docs_exist(self) -> None:
         for name in (
@@ -66,7 +70,7 @@ class PluginManifestTests(unittest.TestCase):
             ".gitignore",
             "skills/grokbot-vikunja-lanes/SKILL.md",
             "examples/env.example",
-            "lanes_gateway/mcp/gateway.py",
+            "lanes_gateway/mcp/stdio.py",
             "lanes_gateway/lanes.py",
             "scripts/configure_plugin.py",
         ):

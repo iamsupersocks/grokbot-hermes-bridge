@@ -2,7 +2,7 @@
   "name": "grokbot-vikunja-lanes",
   "version": "0.1.0",
   "displayName": "GrokBot Vikunja Lanes",
-  "description": "Submit and inspect operator-owned Vikunja lanes over MCP OAuth.",
+  "description": "Submit and inspect operator-owned Vikunja lanes over local MCP stdio.",
   "license": "MIT",
   "keywords": ["vikunja", "mcp", "grok", "lanes"],
   "author": {

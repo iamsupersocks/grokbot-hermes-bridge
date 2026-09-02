@@ -3,12 +3,13 @@
 The dedicated MCP tools accept only validated fields:
 
 * ``lane_submit(project_alias, repo_id, objective, acceptance_criteria)``
-  maps the alias and repo id through operator environment, requires a
-  durable safe idempotent state file, persists ``opening`` before the
-  first ``open``, persists ``opened`` before ``worker``, resumes
-  ``worker`` on the same card after an incomplete submit, refuses a
-  second ``open`` when ``opening`` is uncertain, and replays reused
-  success only for ``completed``.
+  maps the alias and repo id through operator environment, validates a
+  local checkout path, transmits the separate cockpit path to the
+  wrapper, requires a durable safe idempotent state file, persists
+  ``opening`` before the first ``open``, persists ``opened`` before
+  ``worker``, resumes ``worker`` on the same card after an incomplete
+  submit, refuses a second ``open`` when ``opening`` is uncertain, and
+  replays reused success only for ``completed``.
 * ``lane_status(card_id)`` calls only ``planka-build show`` with a
   validated card id and returns redacted card, status, judge, worker,
   lane, and QA fields. Raw wrapper output is never returned.
@@ -632,6 +633,8 @@ class LaneService:
         projects: Optional[Sequence[str]] = None,
         project_titles: Optional[Mapping[str, str]] = None,
         repos: Optional[Mapping[str, str]] = None,
+        local_repos: Optional[Mapping[str, str]] = None,
+        cockpit_repos: Optional[Mapping[str, str]] = None,
         timeout_seconds: object = DEFAULT_TIMEOUT_SECONDS,
         state_file: Optional[str] = None,
         runner: Optional[Callable] = None,
@@ -640,7 +643,20 @@ class LaneService:
         self.cockpit_bin = cockpit_bin
         self.projects = list(projects or [])
         self.project_titles = dict(project_titles or {})
-        self.repos = dict(repos or {})
+        incoming_local = dict(local_repos or {})
+        incoming_cockpit = dict(cockpit_repos or {})
+        incoming_repos = dict(repos or {})
+        if incoming_local or incoming_cockpit:
+            self.local_repos = incoming_local
+            self.cockpit_repos = incoming_cockpit
+        else:
+            self.local_repos = dict(incoming_repos)
+            self.cockpit_repos = dict(incoming_repos)
+        self.repos = {
+            repo_id: self.cockpit_repos[repo_id]
+            for repo_id in self.local_repos
+            if repo_id in self.cockpit_repos
+        }
         try:
             timeout = float(timeout_seconds)  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -1020,8 +1036,9 @@ class LaneService:
             return _error_payload(error or "invalid_objective")
 
         project_title = self.resolve_project_title(fields["project"])
-        repo_path = self.repos[fields["repo_id"]]
-        doctor_error = doctor_repo(repo_path)
+        local_path = self.local_repos[fields["repo_id"]]
+        repo_path = self.cockpit_repos[fields["repo_id"]]
+        doctor_error = doctor_repo(local_path)
         if doctor_error:
             logger.info("lanes result=%s", doctor_error)
             return _error_payload(doctor_error)

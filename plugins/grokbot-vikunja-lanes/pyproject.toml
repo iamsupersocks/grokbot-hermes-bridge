@@ -5,15 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "grokbot-vikunja-lanes"
 version = "0.1.0"
-description = "Self-hosted OAuth MCP gateway from Grok Bot to operator-owned Vikunja lanes"
+description = "Local stdio MCP server from Grok Bot to operator-owned Vikunja lanes"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Supersocks" }]
-dependencies = [
-  "mcp>=1.29,<2",
-  "uvicorn>=0.30,<1",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = ["detect-secrets>=1.5,<2"]
