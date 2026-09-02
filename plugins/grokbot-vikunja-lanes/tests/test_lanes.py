@@ -14,6 +14,7 @@ from lanes_gateway.lanes import (
     MAX_STATE_BYTES,
     PHASE_COMPLETED,
     PHASE_OPENED,
+    PHASE_OPENING,
     LaneService,
     LaneStateStore,
     doctor_repo,
@@ -23,6 +24,7 @@ from lanes_gateway.lanes import (
     preflight_state_file,
     validate_card_id,
     validate_submit_fields,
+    _fingerprint,
 )
 
 
@@ -77,6 +79,17 @@ def _submit(service: LaneService, **overrides):
     return asyncio.run(_submit_async(service, **overrides))
 
 
+def _restart(service: LaneService, runner, state_file: str) -> LaneService:
+    return LaneService(
+        cockpit_bin=service.cockpit_bin,
+        projects=[PROJECT],
+        project_titles=service.project_titles,
+        repos=service.repos,
+        runner=runner,
+        state_file=state_file,
+    )
+
+
 class FakeWrapper:
     def __init__(
         self,
@@ -84,6 +97,8 @@ class FakeWrapper:
         card: str = "vikunja:9",
         parent: str = "anchor-1",
         fail_worker_times: int = 0,
+        fail_open_times: int = 0,
+        timeout_open: bool = False,
         state_file: str | None = None,
         lock_parent_after_open: Path | None = None,
     ) -> None:
@@ -91,25 +106,37 @@ class FakeWrapper:
         self.card = card
         self.parent = parent
         self.fail_worker_times = fail_worker_times
+        self.fail_open_times = fail_open_times
+        self.timeout_open = timeout_open
         self.worker_attempts = 0
+        self.open_attempts = 0
         self.state_file = state_file
+        self.state_at_open: dict | None = None
         self.state_at_worker: dict | None = None
         self.lock_parent_after_open = lock_parent_after_open
+
+    def _snapshot_state(self) -> dict | None:
+        if self.state_file and Path(self.state_file).exists():
+            return json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        return None
 
     async def __call__(self, argv: list[str]) -> tuple[bytes, int]:
         self.calls.append(list(argv))
         verb = argv[1] if len(argv) > 1 else ""
         if verb == "open":
+            self.open_attempts += 1
+            self.state_at_open = self._snapshot_state()
+            if self.timeout_open:
+                raise asyncio.TimeoutError()
+            if self.open_attempts <= self.fail_open_times:
+                return b"fail", 1
             payload = {"card_id": self.card, "parent_task": self.parent, "state": {"path": argv[-3]}}
             if self.lock_parent_after_open is not None:
                 self.lock_parent_after_open.chmod(0o500)
             return json.dumps(payload).encode("utf-8"), 0
         if verb == "worker":
             self.worker_attempts += 1
-            if self.state_file and Path(self.state_file).exists():
-                self.state_at_worker = json.loads(
-                    Path(self.state_file).read_text(encoding="utf-8")
-                )
+            self.state_at_worker = self._snapshot_state()
             if self.worker_attempts <= self.fail_worker_times:
                 return b"fail", 1
             payload = {
@@ -367,6 +394,94 @@ class SubmitTests(unittest.TestCase):
                 root.chmod(0o700)
         self.assertEqual(result["error"], "state_unavailable")
         self.assertEqual([call[1] for call in wrapper.calls], ["open"])
+
+    def test_opening_persists_before_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            wrapper = FakeWrapper(state_file=state_file)
+            service = _service(root, wrapper, state_file=state_file)
+            result = _submit(service)
+            self.assertTrue(result["ok"])
+            self.assertIsNotNone(wrapper.state_at_open)
+            entry = next(iter(wrapper.state_at_open["entries"].values()))
+            self.assertEqual(entry["phase"], PHASE_OPENING)
+            self.assertEqual(entry["card"], "")
+            self.assertEqual(entry["anchor"], "")
+
+    def test_seeded_opening_requires_reconciliation_without_second_open(self) -> None:
+        wrapper = FakeWrapper(card="vikunja:8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            fp = _fingerprint(PROJECT, REPO_ID, OBJECTIVE, ACCEPTANCE)
+            Path(state_file).write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": {
+                            fp: {
+                                "phase": PHASE_OPENING,
+                                "card": "",
+                                "anchor": "",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            service = _service(root, wrapper, state_file=state_file)
+            result = _submit(service)
+            self.assertEqual(result["error"], "needs_reconciliation")
+            self.assertFalse(result["reused"])
+            self.assertEqual(wrapper.calls, [])
+            persisted = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            entry = next(iter(persisted["entries"].values()))
+            self.assertEqual(entry["phase"], PHASE_OPENING)
+
+    def test_restart_after_open_timeout_does_not_open_again(self) -> None:
+        wrapper = FakeWrapper(timeout_open=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            first = _service(root, wrapper, state_file=state_file)
+            result = _submit(first)
+            self.assertEqual(result["error"], "wrapper_timeout")
+            persisted = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            entry = next(iter(persisted["entries"].values()))
+            self.assertEqual(entry["phase"], PHASE_OPENING)
+            wrapper2 = FakeWrapper(card="vikunja:8")
+            second = _submit(_restart(first, wrapper2, state_file))
+            self.assertEqual(second["error"], "needs_reconciliation")
+            self.assertFalse(second["reused"])
+            self.assertEqual(wrapper2.calls, [])
+
+    def test_restart_after_open_failure_does_not_open_again(self) -> None:
+        wrapper = FakeWrapper(fail_open_times=99)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            first = _service(root, wrapper, state_file=state_file)
+            result = _submit(first)
+            self.assertEqual(result["error"], "wrapper_exit")
+            self.assertEqual([call[1] for call in wrapper.calls], ["open"])
+            wrapper2 = FakeWrapper(card="vikunja:8")
+            second = _submit(_restart(first, wrapper2, state_file))
+            self.assertEqual(second["error"], "needs_reconciliation")
+            self.assertEqual(wrapper2.calls, [])
+
+    def test_opening_persist_failure_skips_open(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+
+            def boom(*_args, **_kwargs):
+                raise OSError("disk full")
+
+            service._state.put = boom  # type: ignore[method-assign]
+            result = _submit(service)
+        self.assertEqual(result["error"], "state_unavailable")
+        self.assertEqual(wrapper.calls, [])
 
     def test_legacy_entry_without_phase_replays_as_completed(self) -> None:
         wrapper = FakeWrapper()
@@ -680,6 +795,8 @@ class SubmitTests(unittest.TestCase):
             fp_ok = "a" * 64
             fp_bad_lane = "c" * 64
             fp_bad_phase = "d" * 64
+            fp_opening = "e" * 64
+            fp_opening_bad = "f" * 64
             path.write_text(
                 json.dumps(
                     {
@@ -691,6 +808,12 @@ class SubmitTests(unittest.TestCase):
                                 "card": "vikunja:4",
                                 "anchor": "anchor-4",
                                 "phase": "running",
+                            },
+                            fp_opening: {"phase": PHASE_OPENING, "card": "", "anchor": ""},
+                            fp_opening_bad: {
+                                "phase": PHASE_OPENING,
+                                "card": "/tmp/injected",
+                                "anchor": "bad lane!",
                             },
                         },
                     }
@@ -704,6 +827,16 @@ class SubmitTests(unittest.TestCase):
             self.assertEqual(loaded["phase"], PHASE_COMPLETED)
             self.assertIsNone(store.get(fp_bad_lane))
             self.assertIsNone(store.get(fp_bad_phase))
+            opening = store.get(fp_opening)
+            self.assertIsNotNone(opening)
+            assert opening is not None
+            self.assertEqual(opening["phase"], PHASE_OPENING)
+            tainted = store.get(fp_opening_bad)
+            self.assertIsNotNone(tainted)
+            assert tainted is not None
+            self.assertEqual(tainted["phase"], PHASE_OPENING)
+            self.assertEqual(tainted["card"], "")
+            self.assertEqual(tainted["anchor"], "")
 
     def test_store_refuses_oversized_state_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -758,6 +891,12 @@ class DocsTests(unittest.TestCase):
                 self.assertIn("lane_status", text)
             self.assertNotIn("GROKBOT_LANES_WRAPPER_SOURCES", text)
             self.assertNotIn("when-to-use", text)
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        architecture = (root / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        self.assertIn("opening", readme)
+        self.assertIn("needs_reconciliation", readme)
+        self.assertIn("opening", architecture)
+        self.assertIn("manual reconciliation", architecture)
 
 
 if __name__ == "__main__":

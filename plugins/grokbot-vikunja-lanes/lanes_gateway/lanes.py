@@ -4,9 +4,11 @@ The dedicated MCP tools accept only validated fields:
 
 * ``lane_submit(project_alias, repo_id, objective, acceptance_criteria)``
   maps the alias and repo id through operator environment, requires a
-  durable safe idempotent state file, persists ``opened`` before
-  ``worker``, resumes ``worker`` on the same card after an incomplete
-  submit, and replays reused success only for ``completed``.
+  durable safe idempotent state file, persists ``opening`` before the
+  first ``open``, persists ``opened`` before ``worker``, resumes
+  ``worker`` on the same card after an incomplete submit, refuses a
+  second ``open`` when ``opening`` is uncertain, and replays reused
+  success only for ``completed``.
 * ``lane_status(card_id)`` calls only ``planka-build show`` with a
   validated card id and returns redacted card, status, judge, worker,
   lane, and QA fields. Raw wrapper output is never returned.
@@ -47,6 +49,7 @@ __all__ = [
     "TOKEN_RE",
     "PHASE_COMPLETED",
     "PHASE_OPENED",
+    "PHASE_OPENING",
     "LaneService",
     "LaneStateStore",
     "doctor_repo",
@@ -69,9 +72,10 @@ MAX_STATE_BYTES = 1_048_576
 KILL_GRACE_SECONDS = 5.0
 DEFAULT_TIMEOUT_SECONDS = 60.0
 STATE_VERSION = 1
+PHASE_OPENING = "opening"
 PHASE_OPENED = "opened"
 PHASE_COMPLETED = "completed"
-_PHASES = frozenset({PHASE_OPENED, PHASE_COMPLETED})
+_PHASES = frozenset({PHASE_OPENING, PHASE_OPENED, PHASE_COMPLETED})
 
 TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,47}$")
 PUBLIC_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:._-]{0,63}$")
@@ -404,18 +408,39 @@ def _cap_output(payload: Dict[str, object]) -> Dict[str, object]:
     return slim
 
 
+def _sanitize_when(value: object) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        as_float = float(value)
+        finite = as_float == as_float and abs(as_float) != float("inf")
+        return as_float if finite and as_float >= 0 else 0.0
+    return 0.0
+
+
 def _sanitize_state_entry(entry: object) -> Optional[Dict[str, object]]:
     if not isinstance(entry, dict):
-        return None
-    card = _public_id(entry.get("card"))
-    anchor = _public_id(entry.get("anchor"))
-    if card is None or anchor is None:
         return None
     phase = entry.get("phase")
     if phase in (None, ""):
         # 1263 wrote only after worker success; treat missing phase as completed.
         phase = PHASE_COMPLETED
     elif phase not in _PHASES:
+        return None
+    card = _public_id(entry.get("card"))
+    anchor = _public_id(entry.get("anchor"))
+    if phase == PHASE_OPENING:
+        # Uncertain open must survive reload even without a card. Invalid
+        # identifiers are dropped so a retry never issues a second open.
+        return {
+            "card": card or "",
+            "anchor": anchor or "",
+            "phase": PHASE_OPENING,
+            "judge": "",
+            "worker": "",
+            "lane": "",
+            "qa": "",
+            "when": _sanitize_when(entry.get("when")),
+        }
+    if card is None or anchor is None:
         return None
     cleaned: Dict[str, object] = {"card": card, "anchor": anchor, "phase": phase}
     for key in ("judge", "worker"):
@@ -442,13 +467,7 @@ def _sanitize_state_entry(entry: object) -> Optional[Dict[str, object]]:
         if checked_qa is None:
             return None
         cleaned["qa"] = checked_qa
-    when = entry.get("when")
-    if isinstance(when, (int, float)) and not isinstance(when, bool):
-        as_float = float(when)
-        finite = as_float == as_float and abs(as_float) != float("inf")
-        cleaned["when"] = as_float if finite and as_float >= 0 else 0.0
-    else:
-        cleaned["when"] = 0.0
+    cleaned["when"] = _sanitize_when(entry.get("when"))
     return cleaned
 
 
@@ -508,7 +527,7 @@ def _extract_status(parsed: Mapping[str, object], fallback_card: str) -> Dict[st
 
 
 class LaneStateStore:
-    """Bounded, persistent, atomic (0600) cache for opened and completed submits."""
+    """Bounded, persistent, atomic (0600) cache for opening, opened, and completed submits."""
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
@@ -802,11 +821,21 @@ class LaneService:
             await asyncio.shield(self._kill_and_reap(proc))
             raise
 
+    def _opening_entry(self, fp: str) -> Optional[Dict[str, object]]:
+        entry = _sanitize_state_entry(self._state.get(fp))
+        if entry is None or entry.get("phase") != PHASE_OPENING:
+            return None
+        return entry
+
     def _opened_entry(self, fp: str) -> Optional[Dict[str, object]]:
         entry = _sanitize_state_entry(self._state.get(fp))
         if entry is None or entry.get("phase") != PHASE_OPENED:
             return None
         return entry
+
+    def _reconciliation_payload(self) -> Dict[str, object]:
+        logger.info("lanes result=needs_reconciliation")
+        return _error_payload("needs_reconciliation")
 
     def _cached_payload(self, fp: str) -> Optional[Dict[str, object]]:
         entry = _sanitize_state_entry(self._state.get(fp))
@@ -827,6 +856,24 @@ class LaneService:
             }
         )
 
+    def _persist_opening(self, fp: str) -> Optional[str]:
+        try:
+            self._state.put(
+                fp,
+                {
+                    "phase": PHASE_OPENING,
+                    "card": "",
+                    "anchor": "",
+                    "judge": "",
+                    "worker": "",
+                    "lane": "",
+                    "qa": "",
+                },
+            )
+        except OSError:
+            return "state_unavailable"
+        return None
+
     async def _run_fresh(
         self,
         fields: Dict[str, str],
@@ -835,8 +882,15 @@ class LaneService:
         binary: Path,
         fp: str,
     ) -> Dict[str, object]:
+        if self._opening_entry(fp) is not None:
+            return self._reconciliation_payload()
+
         opened_entry = self._opened_entry(fp)
         if opened_entry is None:
+            persist_error = self._persist_opening(fp)
+            if persist_error:
+                logger.info("lanes result=%s", persist_error)
+                return _error_payload(persist_error)
             try:
                 open_out, open_rc = await self._run(
                     self._open_argv(
@@ -989,6 +1043,9 @@ class LaneService:
             fields["acceptance"],
         )
 
+        if self._opening_entry(fp) is not None:
+            return self._reconciliation_payload()
+
         cached = self._cached_payload(fp)
         if cached is not None:
             logger.info("lanes result=ok reused=True")
@@ -996,6 +1053,8 @@ class LaneService:
 
         lock = await self._acquire_dedup_lock()
         try:
+            if self._opening_entry(fp) is not None:
+                return self._reconciliation_payload()
             cached = self._cached_payload(fp)
             if cached is not None:
                 logger.info("lanes result=ok reused=True")

@@ -20,6 +20,9 @@ Security fixes target the latest copy of this standalone plugin folder.
   command.
 - Treat wrapper output as untrusted. The gateway returns redacted fields
   only and never echoes raw stdout.
+- Persist `opening` before the first wrapper `open`. An uncertain
+  `opening` fingerprint requires manual reconciliation and never issues
+  a second `open`.
 
 ## Known limitations
 

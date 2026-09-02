@@ -2,8 +2,8 @@
 
 Builds the MCP ``FastMCP`` server exposing exactly two tools:
 
-  * ``lane_submit`` — map alias/repo, persist idempotent state, call
-    ``planka-build open`` then ``planka-build worker``;
+  * ``lane_submit`` — map alias/repo, persist ``opening`` before
+    ``planka-build open``, persist ``opened`` before ``worker``;
   * ``lane_status`` — call ``planka-build show`` with a validated card id
     and return redacted card, status, judge, worker, lane, and QA.
 

@@ -38,6 +38,9 @@ as an MCP bearer token.
   stay allowed.
 - No client lane override is accepted. Worker argv never includes
   `--source`, `--request`, or `--lane`. Codex remains the orchestrator.
+- Submit persists `opening` before the first `open`. A retry of that
+  uncertain fingerprint returns `needs_reconciliation` and never issues
+  a second `open`.
 - `open` persists `opened` before `worker` starts. A retry of that
   fingerprint resumes `worker` on the same card. Only a `completed`
   fingerprint is returned as reused success.
