@@ -1,0 +1,630 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from lanes_gateway.lanes import (
+    COCKPIT_BASENAME,
+    MAX_OBJECTIVE_LEN,
+    MAX_PROJECT_TITLE_LEN,
+    MAX_STATE_BYTES,
+    LaneService,
+    LaneStateStore,
+    doctor_repo,
+    parse_project_aliases,
+    parse_project_titles,
+    parse_repos,
+    parse_wrapper_sources,
+    preflight_state_file,
+    resolve_source,
+    validate_card_id,
+    validate_submit_fields,
+)
+
+
+PROJECT = "labx"
+REPO_ID = "example-repo"
+OBJECTIVE = "Add bounded lanes tool"
+ACCEPTANCE = "Schema rejects unsafe input"
+
+
+def _git_repo(root: Path) -> Path:
+    repo = root / "repo"
+    repo.mkdir(exist_ok=True)
+    (repo / ".git").mkdir(exist_ok=True)
+    return repo
+
+
+def _wrapper_bin(root: Path) -> Path:
+    binary = root / COCKPIT_BASENAME
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(binary, 0o700)
+    return binary
+
+
+def _state_file(root: Path) -> str:
+    return str(root.resolve() / "lanes-state.json")
+
+
+def _service(root: Path, runner, *, state_file: str | None = "auto", wrapper_sources=()) -> LaneService:
+    repo = _git_repo(root)
+    binary = _wrapper_bin(root)
+    return LaneService(
+        cockpit_bin=str(binary),
+        projects=[PROJECT],
+        repos={REPO_ID: str(repo)},
+        wrapper_sources=wrapper_sources,
+        runner=runner,
+        state_file=_state_file(root) if state_file == "auto" else state_file,
+    )
+
+
+async def _submit_async(service: LaneService, **overrides) -> dict:
+    kwargs = {
+        "project_alias": PROJECT,
+        "repo_id": REPO_ID,
+        "objective": OBJECTIVE,
+        "acceptance_criteria": ACCEPTANCE,
+    }
+    kwargs.update(overrides)
+    return await service.submit(**kwargs)
+
+
+def _submit(service: LaneService, **overrides):
+    return asyncio.run(_submit_async(service, **overrides))
+
+
+class FakeWrapper:
+    def __init__(self, *, card: str = "vikunja:9", parent: str = "anchor-1") -> None:
+        self.calls: list[list[str]] = []
+        self.card = card
+        self.parent = parent
+
+    async def __call__(self, argv: list[str]) -> tuple[bytes, int]:
+        self.calls.append(list(argv))
+        verb = argv[1] if len(argv) > 1 else ""
+        if verb == "open":
+            payload = {"card_id": self.card, "parent_task": self.parent, "state": {"path": argv[-3]}}
+            return json.dumps(payload).encode("utf-8"), 0
+        if verb == "worker":
+            payload = {
+                "graph": {"judge_task_id": "judge-1", "worker_task_id": "worker-1"},
+                "lane": "grok",
+                "qa": "pending",
+                "dispatch_dry_run": {"spawned": []},
+            }
+            return json.dumps(payload).encode("utf-8"), 0
+        if verb == "show":
+            payload = {
+                "card": {"id": self.card, "list": "Doing", "title": "example", "description": "/tmp/secret"},
+                "parent_task": self.parent,
+                "judge_task_id": "judge-1",
+                "worker_task_id": "worker-1",
+                "lane": "grok",
+                "qa": "pending",
+                "raw": "never-return-this",
+            }
+            return json.dumps(payload).encode("utf-8"), 0
+        return b"unexpected", 2
+
+
+class SchemaTests(unittest.TestCase):
+    def test_valid_fields_pass(self) -> None:
+        fields, error = validate_submit_fields(
+            project_alias=PROJECT,
+            repo_id=REPO_ID,
+            objective=OBJECTIVE,
+            acceptance_criteria=ACCEPTANCE,
+            allowed_projects=[PROJECT],
+            allowed_repos={REPO_ID: "/absolute/path/to/example-repo"},
+        )
+        self.assertIsNone(error)
+        assert fields is not None
+        self.assertEqual(fields["project"], PROJECT)
+
+    def test_empty_and_oversized_text_rejected(self) -> None:
+        allowed = ([PROJECT], {REPO_ID: "/absolute/path/to/example-repo"})
+        _, empty = validate_submit_fields(
+            project_alias=PROJECT,
+            repo_id=REPO_ID,
+            objective="   ",
+            acceptance_criteria=ACCEPTANCE,
+            allowed_projects=allowed[0],
+            allowed_repos=allowed[1],
+        )
+        self.assertEqual(empty, "invalid_objective")
+        _, long = validate_submit_fields(
+            project_alias=PROJECT,
+            repo_id=REPO_ID,
+            objective="A" * (MAX_OBJECTIVE_LEN + 1),
+            acceptance_criteria=ACCEPTANCE,
+            allowed_projects=allowed[0],
+            allowed_repos=allowed[1],
+        )
+        self.assertEqual(long, "invalid_objective")
+
+    def test_unknown_allowlist_entries_rejected(self) -> None:
+        _, project_err = validate_submit_fields(
+            project_alias="other",
+            repo_id=REPO_ID,
+            objective=OBJECTIVE,
+            acceptance_criteria=ACCEPTANCE,
+            allowed_projects=[PROJECT],
+            allowed_repos={REPO_ID: "/absolute/path/to/example-repo"},
+        )
+        self.assertEqual(project_err, "project_not_allowed")
+        _, repo_err = validate_submit_fields(
+            project_alias=PROJECT,
+            repo_id="other-repo",
+            objective=OBJECTIVE,
+            acceptance_criteria=ACCEPTANCE,
+            allowed_projects=[PROJECT],
+            allowed_repos={REPO_ID: "/absolute/path/to/example-repo"},
+        )
+        self.assertEqual(repo_err, "repo_not_allowed")
+
+    def test_path_host_command_secret_shapes_refused(self) -> None:
+        cases = (
+            ("project_alias", "../etc"),
+            ("project_alias", "labx/tmp"),
+            ("repo_id", "/tmp/repo"),
+            ("repo_id", "example/repo"),
+            ("objective", "write into /tmp/cache"),
+            ("objective", "see https://evil.example/hook"),
+            ("objective", "run make && deploy"),
+            ("objective", "please rotate the token now"),
+            ("acceptance_criteria", "export the secret now"),
+            ("acceptance_criteria", "pipe with | sh"),
+        )
+        for field, value in cases:
+            kwargs = {
+                "project_alias": PROJECT,
+                "repo_id": REPO_ID,
+                "objective": OBJECTIVE,
+                "acceptance_criteria": ACCEPTANCE,
+                field: value,
+            }
+            with self.subTest(field=field, value=value):
+                _, error = validate_submit_fields(
+                    allowed_projects=[PROJECT],
+                    allowed_repos={REPO_ID: "/absolute/path/to/example-repo"},
+                    **kwargs,
+                )
+                self.assertIn(error, {"invalid_project", "invalid_repo_id", "forbidden_input"})
+
+    def test_card_id_validation(self) -> None:
+        self.assertEqual(validate_card_id("vikunja:9"), "vikunja:9")
+        self.assertEqual(validate_card_id("card-42"), "card-42")
+        self.assertEqual(validate_card_id("9"), "9")
+        self.assertIsNone(validate_card_id("../etc"))
+        self.assertIsNone(validate_card_id("/tmp/card"))
+        self.assertIsNone(validate_card_id("https://evil.example"))
+        self.assertIsNone(validate_card_id("not a card"))
+
+
+class ConfigParseTests(unittest.TestCase):
+    def test_parses_allowlists_and_drops_unsafe_entries(self) -> None:
+        self.assertEqual(parse_project_aliases("labx,bad/id,labx"), ["labx"])
+        repos = parse_repos(
+            "example-repo=/absolute/path/to/example-repo,"
+            "bad=relative/path,"
+            "also=../escape"
+        )
+        self.assertEqual(repos, {"example-repo": "/absolute/path/to/example-repo"})
+
+    def test_parses_project_titles_mapping(self) -> None:
+        titles = parse_project_titles("labx=LabX Platform (public),bad=/tmp/x")
+        self.assertEqual(titles["labx"], "LabX Platform (public)")
+        self.assertNotIn("bad", titles)
+
+    def test_oversized_title_dropped(self) -> None:
+        titles = parse_project_titles("labx=" + ("A" * (MAX_PROJECT_TITLE_LEN + 1)))
+        self.assertEqual(titles, {})
+
+    def test_wrapper_sources_keep_only_grokbot_or_grok(self) -> None:
+        self.assertEqual(parse_wrapper_sources("grokbot,telegram,karen,codex,grok"), ("grokbot", "grok"))
+        self.assertEqual(resolve_source(("grok",)), "grok")
+        self.assertEqual(resolve_source(("grokbot", "grok")), "grokbot")
+        self.assertIsNone(resolve_source(()))
+
+    def test_doctor_repo_accepts_git_dir_and_refuses_nongit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _git_repo(root)
+            self.assertIsNone(doctor_repo(str(repo)))
+            other = root / "other"
+            other.mkdir()
+            self.assertEqual(doctor_repo(str(other)), "repo_unhealthy")
+            self.assertEqual(doctor_repo("relative/repo"), "repo_unhealthy")
+
+
+class SubmitTests(unittest.TestCase):
+    def test_success_redacts_paths_and_caps_json(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper, wrapper_sources=("grokbot",))
+            result = _submit(service)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["card"], "vikunja:9")
+        self.assertEqual(result["lane"], "grok")
+        self.assertEqual(result["qa"], "pending")
+        self.assertEqual(result["orchestrator"], "codex")
+        dumped = json.dumps(result)
+        self.assertNotIn("/tmp", dumped)
+        self.assertNotIn("dispatch_dry_run", dumped)
+        for call in wrapper.calls:
+            self.assertNotIn("push", call)
+            self.assertNotIn("deploy", call)
+            self.assertNotIn("--lane", call)
+            self.assertNotIn("--request", call)
+
+    def test_fixed_open_and_worker_argv(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper, wrapper_sources=("grokbot",))
+            _submit(service)
+        self.assertEqual([call[1] for call in wrapper.calls], ["open", "worker"])
+        open_argv, worker_argv = wrapper.calls
+        self.assertEqual(Path(open_argv[0]).name, COCKPIT_BASENAME)
+        self.assertEqual(open_argv[1], "open")
+        self.assertEqual(worker_argv[1], "worker")
+        self.assertIn("--source", worker_argv)
+        self.assertEqual(worker_argv[worker_argv.index("--source") + 1], "grokbot")
+        self.assertNotIn("--lane", worker_argv)
+
+    def test_source_omitted_when_wrapper_does_not_allow_grokbot_or_grok(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper, wrapper_sources=())
+            _submit(service)
+        worker_argv = wrapper.calls[1]
+        self.assertNotIn("--source", worker_argv)
+        self.assertNotIn("telegram", worker_argv)
+        self.assertNotIn("karen", worker_argv)
+
+    def test_identical_retry_reuses_result_without_relaunching(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            first = _submit(service)
+            second = _submit(service)
+        self.assertFalse(first["reused"])
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["card"], first["card"])
+        self.assertEqual(len(wrapper.calls), 2)
+
+    def test_concurrent_identical_submits_launch_once(self) -> None:
+        wrapper = FakeWrapper()
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                service = _service(Path(tmp), wrapper)
+                await asyncio.gather(
+                    _submit_async(service),
+                    _submit_async(service),
+                )
+
+        asyncio.run(_run())
+        self.assertEqual(len(wrapper.calls), 2)
+
+    def test_restart_serves_result_without_relaunch(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            first = _service(root, wrapper, state_file=state_file)
+            r1 = _submit(first)
+            wrapper2 = FakeWrapper()
+            second = LaneService(
+                cockpit_bin=first.cockpit_bin,
+                projects=[PROJECT],
+                repos=first.repos,
+                runner=wrapper2,
+                state_file=state_file,
+            )
+            r2 = _submit(second)
+            self.assertTrue(r1["ok"])
+            self.assertTrue(r2["reused"])
+            self.assertEqual(wrapper2.calls, [])
+            self.assertEqual(os.stat(state_file).st_mode & 0o777, 0o600)
+            self.assertNotIn(state_file, json.dumps(r2))
+
+    def test_unhealthy_repo_does_not_call_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = _wrapper_bin(root)
+            service = LaneService(
+                cockpit_bin=str(binary),
+                projects=[PROJECT],
+                repos={REPO_ID: str(root / "missing")},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+        self.assertEqual(result["error"], "repo_unhealthy")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_missing_wrapper_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = LaneService(
+                cockpit_bin=None,
+                projects=[PROJECT],
+                repos={REPO_ID: str(_git_repo(root))},
+                runner=FakeWrapper(),
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+        self.assertEqual(result["error"], "cockpit_unavailable")
+
+    def test_wrong_wrapper_basename_is_unavailable(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "not-planka-build"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(binary, 0o700)
+            service = LaneService(
+                cockpit_bin=str(binary),
+                projects=[PROJECT],
+                repos={REPO_ID: str(_git_repo(root))},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            result = _submit(service)
+        self.assertEqual(result["error"], "cockpit_unavailable")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_wrapper_exit_and_bad_json(self) -> None:
+        async def bad(argv):
+            return b"not-json", 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _submit(_service(Path(tmp), bad))
+        self.assertEqual(result["error"], "wrapper_output")
+
+    def test_path_shaped_input_never_reaches_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            result = _submit(service, objective="write into /tmp/cache")
+        self.assertEqual(result["error"], "forbidden_input")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_output_omits_mapped_repo_path(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            result = _submit(service)
+            dumped = json.dumps(result)
+            for value in service.repos.values():
+                self.assertNotIn(value, dumped)
+
+    def test_alias_maps_to_real_space_title(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = LaneService(
+                cockpit_bin=str(_wrapper_bin(root)),
+                projects=[PROJECT],
+                project_titles={PROJECT: "LabX Platform"},
+                repos={REPO_ID: str(_git_repo(root))},
+                runner=wrapper,
+                state_file=_state_file(root),
+            )
+            _submit(service)
+        self.assertEqual(wrapper.calls[0][wrapper.calls[0].index("--project") + 1], "LabX Platform")
+
+    def test_affirmative_verbs_refused_in_objective(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            for text in ("please push the changes", "deploy the service now", "publish this plugin"):
+                result = _submit(service, objective=text)
+                self.assertEqual(result["error"], "affirmative_refused")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_affirmative_verbs_refused_in_acceptance(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            result = _submit(service, acceptance_criteria="we must deploy on Friday")
+        self.assertEqual(result["error"], "affirmative_refused")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_stray_negation_does_not_whitelist_later_verb(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            for text in (
+                "No tests, deploy the service",
+                "Sans push, puis deploy the service",
+                "no push then deploy the service",
+                "avoid tests and deploy the service",
+            ):
+                result = _submit(service, objective=text)
+                self.assertEqual(result["error"], "affirmative_refused")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_negative_protective_phrasing_allowed(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            for text in (
+                "No push, merge, deploy or publish.",
+                "without deploying anything",
+                "do not push",
+                "sans push ni deploy",
+                "no push and no deploy",
+            ):
+                result = _submit(service, objective=text)
+                self.assertTrue(result["ok"], text)
+        self.assertGreater(len(wrapper.calls), 0)
+
+    def test_missing_state_file_refuses_before_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper, state_file=None)
+            result = _submit(service)
+        self.assertEqual(result["error"], "state_unavailable")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_symlinked_state_path_refused_zero_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "real-state.json"
+            target.write_text("{}", encoding="utf-8")
+            link = root / "link-state.json"
+            link.symlink_to(target)
+            service = _service(root, wrapper, state_file=str(link))
+            result = _submit(service)
+        self.assertEqual(result["error"], "state_unavailable")
+        self.assertEqual(wrapper.calls, [])
+
+    def test_symlinked_parent_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            self.assertEqual(
+                preflight_state_file(str(link_dir / "state.json")),
+                "state_unavailable",
+            )
+
+    def test_relative_missing_parent_and_bad_shapes_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertEqual(
+                preflight_state_file(str(root / "missing" / "state.json")),
+                "state_unavailable",
+            )
+            for bad in ("relative.json", "", None, "/"):
+                self.assertEqual(preflight_state_file(bad), "state_unavailable")
+
+    def test_unwritable_parent_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            locked = Path(tmp).resolve() / "locked"
+            locked.mkdir()
+            locked.chmod(0o500)
+            try:
+                self.assertEqual(
+                    preflight_state_file(str(locked / "state.json")),
+                    "state_unavailable",
+                )
+            finally:
+                locked.chmod(0o700)
+
+    def test_healthy_path_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertIsNone(preflight_state_file(str(root / "state.json")))
+
+    def test_tampered_entry_is_never_replayed(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            service = _service(root, wrapper, state_file=state_file)
+            first = _submit(service)
+            self.assertTrue(first["ok"])
+            data = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            fp = next(iter(data["entries"]))
+            data["entries"][fp]["card"] = "/tmp/injected"
+            Path(state_file).write_text(json.dumps(data), encoding="utf-8")
+            wrapper2 = FakeWrapper(card="vikunja:8")
+            restarted = LaneService(
+                cockpit_bin=service.cockpit_bin,
+                projects=[PROJECT],
+                repos=service.repos,
+                runner=wrapper2,
+                state_file=state_file,
+            )
+            second = _submit(restarted)
+            self.assertFalse(second["reused"])
+            self.assertEqual(second["card"], "vikunja:8")
+            self.assertEqual(len(wrapper2.calls), 2)
+            self.assertNotIn("/tmp/injected", json.dumps(second))
+
+    def test_store_drops_invalid_entries_on_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "state.json"
+            fp_ok = "a" * 64
+            fp_bad_lane = "c" * 64
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": {
+                            fp_ok: {"card": "vikunja:1", "anchor": "anchor-1", "lane": "grok"},
+                            fp_bad_lane: {"card": "vikunja:3", "anchor": "anchor-3", "lane": "bad lane!"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = LaneStateStore(str(path))
+            self.assertIsNotNone(store.get(fp_ok))
+            self.assertIsNone(store.get(fp_bad_lane))
+
+    def test_store_refuses_oversized_state_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "state.json"
+            path.write_bytes(b"{" + b"a" * (MAX_STATE_BYTES + 8))
+            store = LaneStateStore(str(path))
+            self.assertEqual(store.get("a" * 64), None)
+
+
+class StatusTests(unittest.TestCase):
+    def test_status_calls_only_show_and_redacts(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            result = asyncio.run(service.status("vikunja:9"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["card"], "vikunja:9")
+        self.assertEqual(result["status"], "Doing")
+        self.assertEqual(result["judge"], "judge-1")
+        self.assertEqual(result["worker"], "worker-1")
+        self.assertEqual(result["lane"], "grok")
+        self.assertEqual(result["qa"], "pending")
+        dumped = json.dumps(result)
+        self.assertNotIn("never-return-this", dumped)
+        self.assertNotIn("/tmp/secret", dumped)
+        self.assertNotIn("description", dumped)
+        self.assertEqual(len(wrapper.calls), 1)
+        self.assertEqual(wrapper.calls[0][1:], ["show", "--card-id", "vikunja:9"])
+        self.assertNotIn("--lane", wrapper.calls[0])
+
+    def test_invalid_card_never_calls_wrapper(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            result = asyncio.run(service.status("../etc/passwd"))
+        self.assertEqual(result["error"], "invalid_card")
+        self.assertIsNone(result["status"])
+        self.assertEqual(wrapper.calls, [])
+
+    def test_status_missing_wrapper(self) -> None:
+        result = asyncio.run(LaneService(cockpit_bin=None).status("vikunja:9"))
+        self.assertEqual(result["error"], "cockpit_unavailable")
+
+
+class DocsTests(unittest.TestCase):
+    def test_docs_name_the_two_tools(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for name in ("README.md", "ARCHITECTURE.md", "skills/grokbot-vikunja-lanes/SKILL.md"):
+            text = (root / name).read_text(encoding="utf-8")
+            self.assertIn("lane_submit", text)
+            self.assertIn("lane_status", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

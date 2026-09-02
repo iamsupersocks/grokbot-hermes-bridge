@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "grokbot-vikunja-lanes",
+  "version": "0.1.0",
+  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a self-hosted MCP OAuth gateway.",
+  "license": "MIT",
+  "keywords": ["vikunja", "mcp", "grok", "lanes"],
+  "author": {
+    "name": "Supersocks",
+    "url": "https://github.com/iamsupersocks"
+  },
+  "homepage": "https://github.com/iamsupersocks/grokbot-hermes-bridge#readme",
+  "repository": "https://github.com/iamsupersocks/grokbot-hermes-bridge",
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json"
+}

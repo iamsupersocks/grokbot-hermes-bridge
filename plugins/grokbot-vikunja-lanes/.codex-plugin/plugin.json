@@ -1,0 +1,30 @@
+{
+  "name": "grokbot-vikunja-lanes",
+  "version": "0.1.0",
+  "description": "Connect Grok Bot to operator-owned Vikunja lanes through a self-hosted MCP OAuth gateway.",
+  "license": "MIT",
+  "keywords": ["vikunja", "mcp", "lanes"],
+  "author": {
+    "name": "Supersocks",
+    "url": "https://github.com/iamsupersocks"
+  },
+  "homepage": "https://github.com/iamsupersocks/grokbot-hermes-bridge#readme",
+  "repository": "https://github.com/iamsupersocks/grokbot-hermes-bridge",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "GrokBot Vikunja Lanes",
+    "shortDescription": "Submit and inspect operator-owned Vikunja lanes.",
+    "longDescription": "A minimal OAuth MCP window from Grok Bot or Codex to lane_submit and lane_status only.",
+    "developerName": "Supersocks",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "websiteURL": "https://github.com/iamsupersocks/grokbot-hermes-bridge",
+    "defaultPrompt": [
+      "Submit this bounded lanes request.",
+      "Check the status of this card.",
+      "Do not push, merge, deploy, or publish."
+    ],
+    "brandColor": "#111827"
+  }
+}

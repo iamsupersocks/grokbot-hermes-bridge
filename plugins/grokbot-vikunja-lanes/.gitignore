@@ -1,0 +1,26 @@
+# Local secrets and operator state (never commit)
+.env
+.env.*
+!.env.example
+auth.json
+*.session
+*.pem
+*.key
+lanes-state.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

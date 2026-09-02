@@ -1,0 +1,18 @@
+{
+  "name": "grokbot-vikunja-lanes",
+  "version": "0.1.0",
+  "displayName": "GrokBot Vikunja Lanes",
+  "description": "Submit and inspect operator-owned Vikunja lanes over MCP OAuth.",
+  "license": "MIT",
+  "keywords": ["vikunja", "mcp", "grok", "lanes"],
+  "author": {
+    "name": "Supersocks",
+    "url": "https://github.com/iamsupersocks"
+  },
+  "homepage": "https://github.com/iamsupersocks/grokbot-hermes-bridge#readme",
+  "repository": "https://github.com/iamsupersocks/grokbot-hermes-bridge",
+  "category": "agent-orchestration",
+  "tags": ["agents", "mcp", "vikunja"],
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json"
+}
