@@ -38,8 +38,9 @@ as an MCP bearer token.
   stay allowed.
 - No client lane override is accepted. Worker argv never includes
   `--source`, `--request`, or `--lane`. Codex remains the orchestrator.
-- An identical retry is replayed from the state file without relaunching
-  `open` or `worker`.
+- `open` persists `opened` before `worker` starts. A retry of that
+  fingerprint resumes `worker` on the same card. Only a `completed`
+  fingerprint is returned as reused success.
 
 `lane_status(card_id)`
 

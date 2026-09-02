@@ -25,9 +25,11 @@ server. Owner code, repo paths, and the wrapper path live only in the
 gateway process environment.
 
 `lane_submit` maps an allowlisted alias and repo id, preflights a durable
-state file, then runs `planka-build open` followed by `planka-build
-worker`. Worker argv never includes `--source`, `--request`, or `--lane`.
-Codex remains the orchestrator.
+state file, persists `opened` before `planka-build worker`, and only
+replays a `completed` fingerprint as reused success. A retry of an
+`opened` fingerprint resumes `worker` on the same card. Worker argv
+never includes `--source`, `--request`, or `--lane`. Codex remains the
+orchestrator.
 
 `lane_status` calls only `planka-build show --card-id <validated>` and
 returns card, status, judge, worker, lane, and QA after redaction.

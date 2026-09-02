@@ -12,6 +12,8 @@ from lanes_gateway.lanes import (
     MAX_OBJECTIVE_LEN,
     MAX_PROJECT_TITLE_LEN,
     MAX_STATE_BYTES,
+    PHASE_COMPLETED,
+    PHASE_OPENED,
     LaneService,
     LaneStateStore,
     doctor_repo,
@@ -76,18 +78,40 @@ def _submit(service: LaneService, **overrides):
 
 
 class FakeWrapper:
-    def __init__(self, *, card: str = "vikunja:9", parent: str = "anchor-1") -> None:
+    def __init__(
+        self,
+        *,
+        card: str = "vikunja:9",
+        parent: str = "anchor-1",
+        fail_worker_times: int = 0,
+        state_file: str | None = None,
+        lock_parent_after_open: Path | None = None,
+    ) -> None:
         self.calls: list[list[str]] = []
         self.card = card
         self.parent = parent
+        self.fail_worker_times = fail_worker_times
+        self.worker_attempts = 0
+        self.state_file = state_file
+        self.state_at_worker: dict | None = None
+        self.lock_parent_after_open = lock_parent_after_open
 
     async def __call__(self, argv: list[str]) -> tuple[bytes, int]:
         self.calls.append(list(argv))
         verb = argv[1] if len(argv) > 1 else ""
         if verb == "open":
             payload = {"card_id": self.card, "parent_task": self.parent, "state": {"path": argv[-3]}}
+            if self.lock_parent_after_open is not None:
+                self.lock_parent_after_open.chmod(0o500)
             return json.dumps(payload).encode("utf-8"), 0
         if verb == "worker":
+            self.worker_attempts += 1
+            if self.state_file and Path(self.state_file).exists():
+                self.state_at_worker = json.loads(
+                    Path(self.state_file).read_text(encoding="utf-8")
+                )
+            if self.worker_attempts <= self.fail_worker_times:
+                return b"fail", 1
             payload = {
                 "graph": {"judge_task_id": "judge-1", "worker_task_id": "worker-1"},
                 "lane": "grok",
@@ -280,6 +304,119 @@ class SubmitTests(unittest.TestCase):
         self.assertTrue(second["reused"])
         self.assertEqual(second["card"], first["card"])
         self.assertEqual(len(wrapper.calls), 2)
+
+    def test_opened_persists_before_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            wrapper = FakeWrapper(state_file=state_file)
+            service = _service(root, wrapper, state_file=state_file)
+            result = _submit(service)
+            self.assertTrue(result["ok"])
+            self.assertIsNotNone(wrapper.state_at_worker)
+            entry = next(iter(wrapper.state_at_worker["entries"].values()))
+            self.assertEqual(entry["phase"], PHASE_OPENED)
+            self.assertEqual(entry["card"], "vikunja:9")
+            self.assertEqual(entry["anchor"], "anchor-1")
+            final = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            completed = next(iter(final["entries"].values()))
+            self.assertEqual(completed["phase"], PHASE_COMPLETED)
+
+    def test_retry_after_opened_resumes_worker_on_same_card(self) -> None:
+        wrapper = FakeWrapper(fail_worker_times=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            first = _submit(service)
+            self.assertEqual(first["error"], "wrapper_exit")
+            self.assertFalse(first["reused"])
+            persisted = json.loads(Path(_state_file(Path(tmp))).read_text(encoding="utf-8"))
+            entry = next(iter(persisted["entries"].values()))
+            self.assertEqual(entry["phase"], PHASE_OPENED)
+            self.assertEqual(entry["card"], "vikunja:9")
+            second = _submit(service)
+            self.assertTrue(second["ok"])
+            self.assertFalse(second["reused"])
+            self.assertEqual(second["card"], "vikunja:9")
+        self.assertEqual([call[1] for call in wrapper.calls], ["open", "worker", "worker"])
+        first_worker = wrapper.calls[1]
+        second_worker = wrapper.calls[2]
+        self.assertEqual(first_worker[first_worker.index("--card-id") + 1], "vikunja:9")
+        self.assertEqual(second_worker[second_worker.index("--card-id") + 1], "vikunja:9")
+        self.assertEqual(second_worker[second_worker.index("--parent-task") + 1], "anchor-1")
+
+    def test_opened_is_not_reused_success(self) -> None:
+        wrapper = FakeWrapper(fail_worker_times=99)
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(Path(tmp), wrapper)
+            first = _submit(service)
+            second = _submit(service)
+        self.assertEqual(first["error"], "wrapper_exit")
+        self.assertEqual(second["error"], "wrapper_exit")
+        self.assertFalse(first["reused"])
+        self.assertFalse(second["reused"])
+        self.assertEqual([call[1] for call in wrapper.calls], ["open", "worker", "worker"])
+
+    def test_opened_persist_failure_skips_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wrapper = FakeWrapper(lock_parent_after_open=root)
+            service = _service(root, wrapper)
+            try:
+                result = _submit(service)
+            finally:
+                root.chmod(0o700)
+        self.assertEqual(result["error"], "state_unavailable")
+        self.assertEqual([call[1] for call in wrapper.calls], ["open"])
+
+    def test_legacy_entry_without_phase_replays_as_completed(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            service = _service(root, wrapper, state_file=state_file)
+            first = _submit(service)
+            self.assertTrue(first["ok"])
+            data = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            fp = next(iter(data["entries"]))
+            data["entries"][fp].pop("phase", None)
+            Path(state_file).write_text(json.dumps(data), encoding="utf-8")
+            wrapper2 = FakeWrapper()
+            restarted = LaneService(
+                cockpit_bin=service.cockpit_bin,
+                projects=[PROJECT],
+                repos=service.repos,
+                runner=wrapper2,
+                state_file=state_file,
+            )
+            second = _submit(restarted)
+            self.assertTrue(second["reused"])
+            self.assertEqual(second["card"], first["card"])
+            self.assertEqual(wrapper2.calls, [])
+
+    def test_invalid_phase_is_not_replayed(self) -> None:
+        wrapper = FakeWrapper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = _state_file(root)
+            service = _service(root, wrapper, state_file=state_file)
+            first = _submit(service)
+            self.assertTrue(first["ok"])
+            data = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            fp = next(iter(data["entries"]))
+            data["entries"][fp]["phase"] = "running"
+            Path(state_file).write_text(json.dumps(data), encoding="utf-8")
+            wrapper2 = FakeWrapper(card="vikunja:8")
+            restarted = LaneService(
+                cockpit_bin=service.cockpit_bin,
+                projects=[PROJECT],
+                repos=service.repos,
+                runner=wrapper2,
+                state_file=state_file,
+            )
+            second = _submit(restarted)
+            self.assertFalse(second["reused"])
+            self.assertEqual(second["card"], "vikunja:8")
+            self.assertEqual([call[1] for call in wrapper2.calls], ["open", "worker"])
 
     def test_concurrent_identical_submits_launch_once(self) -> None:
         wrapper = FakeWrapper()
@@ -542,6 +679,7 @@ class SubmitTests(unittest.TestCase):
             path = Path(tmp).resolve() / "state.json"
             fp_ok = "a" * 64
             fp_bad_lane = "c" * 64
+            fp_bad_phase = "d" * 64
             path.write_text(
                 json.dumps(
                     {
@@ -549,14 +687,23 @@ class SubmitTests(unittest.TestCase):
                         "entries": {
                             fp_ok: {"card": "vikunja:1", "anchor": "anchor-1", "lane": "grok"},
                             fp_bad_lane: {"card": "vikunja:3", "anchor": "anchor-3", "lane": "bad lane!"},
+                            fp_bad_phase: {
+                                "card": "vikunja:4",
+                                "anchor": "anchor-4",
+                                "phase": "running",
+                            },
                         },
                     }
                 ),
                 encoding="utf-8",
             )
             store = LaneStateStore(str(path))
-            self.assertIsNotNone(store.get(fp_ok))
+            loaded = store.get(fp_ok)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["phase"], PHASE_COMPLETED)
             self.assertIsNone(store.get(fp_bad_lane))
+            self.assertIsNone(store.get(fp_bad_phase))
 
     def test_store_refuses_oversized_state_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

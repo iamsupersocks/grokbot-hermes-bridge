@@ -4,8 +4,9 @@ The dedicated MCP tools accept only validated fields:
 
 * ``lane_submit(project_alias, repo_id, objective, acceptance_criteria)``
   maps the alias and repo id through operator environment, requires a
-  durable safe idempotent state file, then calls only the absolute
-  ``planka-build`` binary with fixed argv ``open`` then ``worker``.
+  durable safe idempotent state file, persists ``opened`` before
+  ``worker``, resumes ``worker`` on the same card after an incomplete
+  submit, and replays reused success only for ``completed``.
 * ``lane_status(card_id)`` calls only ``planka-build show`` with a
   validated card id and returns redacted card, status, judge, worker,
   lane, and QA fields. Raw wrapper output is never returned.
@@ -44,6 +45,8 @@ __all__ = [
     "MAX_PROJECT_TITLE_LEN",
     "MAX_STATE_BYTES",
     "TOKEN_RE",
+    "PHASE_COMPLETED",
+    "PHASE_OPENED",
     "LaneService",
     "LaneStateStore",
     "doctor_repo",
@@ -66,6 +69,9 @@ MAX_STATE_BYTES = 1_048_576
 KILL_GRACE_SECONDS = 5.0
 DEFAULT_TIMEOUT_SECONDS = 60.0
 STATE_VERSION = 1
+PHASE_OPENED = "opened"
+PHASE_COMPLETED = "completed"
+_PHASES = frozenset({PHASE_OPENED, PHASE_COMPLETED})
 
 TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,47}$")
 PUBLIC_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:._-]{0,63}$")
@@ -405,7 +411,13 @@ def _sanitize_state_entry(entry: object) -> Optional[Dict[str, object]]:
     anchor = _public_id(entry.get("anchor"))
     if card is None or anchor is None:
         return None
-    cleaned: Dict[str, object] = {"card": card, "anchor": anchor}
+    phase = entry.get("phase")
+    if phase in (None, ""):
+        # 1263 wrote only after worker success; treat missing phase as completed.
+        phase = PHASE_COMPLETED
+    elif phase not in _PHASES:
+        return None
+    cleaned: Dict[str, object] = {"card": card, "anchor": anchor, "phase": phase}
     for key in ("judge", "worker"):
         value = entry.get(key)
         if value in (None, ""):
@@ -496,7 +508,7 @@ def _extract_status(parsed: Mapping[str, object], fallback_card: str) -> Dict[st
 
 
 class LaneStateStore:
-    """Bounded, persistent, atomic (0600) result cache for completed submits."""
+    """Bounded, persistent, atomic (0600) cache for opened and completed submits."""
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
@@ -541,10 +553,18 @@ class LaneStateStore:
         return self._entries.get(fp)
 
     def put(self, fp: str, entry: Dict[str, object]) -> None:
+        previous = self._entries.get(fp)
         self._entries[fp] = {"when": time.time(), **entry}
         self._prune()
         if self.path:
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                if previous is None:
+                    self._entries.pop(fp, None)
+                else:
+                    self._entries[fp] = previous
+                raise
 
     def _prune(self) -> None:
         if len(self._entries) <= MAX_STATE_ENTRIES:
@@ -782,9 +802,15 @@ class LaneService:
             await asyncio.shield(self._kill_and_reap(proc))
             raise
 
+    def _opened_entry(self, fp: str) -> Optional[Dict[str, object]]:
+        entry = _sanitize_state_entry(self._state.get(fp))
+        if entry is None or entry.get("phase") != PHASE_OPENED:
+            return None
+        return entry
+
     def _cached_payload(self, fp: str) -> Optional[Dict[str, object]]:
         entry = _sanitize_state_entry(self._state.get(fp))
-        if entry is None:
+        if entry is None or entry.get("phase") != PHASE_COMPLETED:
             return None
         return _cap_output(
             {
@@ -809,32 +835,53 @@ class LaneService:
         binary: Path,
         fp: str,
     ) -> Dict[str, object]:
-        try:
-            open_out, open_rc = await self._run(
-                self._open_argv(
-                    binary,
-                    project_title,
-                    fields["objective"],
-                    repo_path,
-                    fields["acceptance"],
+        opened_entry = self._opened_entry(fp)
+        if opened_entry is None:
+            try:
+                open_out, open_rc = await self._run(
+                    self._open_argv(
+                        binary,
+                        project_title,
+                        fields["objective"],
+                        repo_path,
+                        fields["acceptance"],
+                    )
                 )
-            )
-        except asyncio.TimeoutError:
-            logger.info("lanes result=wrapper_timeout")
-            return _error_payload("wrapper_timeout")
-        except OSError:
-            logger.info("lanes result=wrapper_exit")
-            return _error_payload("wrapper_exit")
+            except asyncio.TimeoutError:
+                logger.info("lanes result=wrapper_timeout")
+                return _error_payload("wrapper_timeout")
+            except OSError:
+                logger.info("lanes result=wrapper_exit")
+                return _error_payload("wrapper_exit")
 
-        if open_rc != 0:
-            logger.info("lanes result=wrapper_exit")
-            return _error_payload("wrapper_exit")
-        opened = _parse_json(open_out)
-        card_id = _public_id((opened or {}).get("card_id"))
-        parent_task = _public_id((opened or {}).get("parent_task"))
-        if opened is None or card_id is None or parent_task is None:
-            logger.info("lanes result=wrapper_output")
-            return _error_payload("wrapper_output")
+            if open_rc != 0:
+                logger.info("lanes result=wrapper_exit")
+                return _error_payload("wrapper_exit")
+            opened = _parse_json(open_out)
+            card_id = _public_id((opened or {}).get("card_id"))
+            parent_task = _public_id((opened or {}).get("parent_task"))
+            if opened is None or card_id is None or parent_task is None:
+                logger.info("lanes result=wrapper_output")
+                return _error_payload("wrapper_output")
+            try:
+                self._state.put(
+                    fp,
+                    {
+                        "phase": PHASE_OPENED,
+                        "card": card_id,
+                        "anchor": parent_task,
+                        "judge": "",
+                        "worker": "",
+                        "lane": "",
+                        "qa": "",
+                    },
+                )
+            except OSError:
+                logger.info("lanes result=state_unavailable")
+                return _error_payload("state_unavailable")
+        else:
+            card_id = str(opened_entry["card"])
+            parent_task = str(opened_entry["anchor"])
 
         try:
             worker_out, worker_rc = await self._run(
@@ -872,6 +919,7 @@ class LaneService:
             self._state.put(
                 fp,
                 {
+                    "phase": PHASE_COMPLETED,
                     "card": card_id,
                     "anchor": parent_task,
                     "judge": judge or "",
