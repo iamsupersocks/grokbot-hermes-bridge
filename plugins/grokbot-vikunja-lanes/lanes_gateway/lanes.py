@@ -10,10 +10,10 @@ The dedicated MCP tools accept only validated fields:
   validated card id and returns redacted card, status, judge, worker,
   lane, and QA fields. Raw wrapper output is never returned.
 
-Source is ``grokbot`` or ``grok`` only when the operator declares that the
-installed wrapper accepts it. No client lane override is accepted. Codex
-remains the orchestrator. Affirmative push/merge/deploy/publish demands
-are refused; direct negative guardrails stay allowed.
+Worker argv never includes ``--source``, ``--request``, or ``--lane``.
+No client lane override is accepted. Codex remains the orchestrator.
+Affirmative push/merge/deploy/publish demands are refused; direct
+negative guardrails stay allowed.
 
 This module never imports or calls a Hermes agent, Hermes CLI, SSH, or a
 client-supplied command or host path.
@@ -43,7 +43,6 @@ __all__ = [
     "MAX_OUTPUT_BYTES",
     "MAX_PROJECT_TITLE_LEN",
     "MAX_STATE_BYTES",
-    "PREFERRED_SOURCES",
     "TOKEN_RE",
     "LaneService",
     "LaneStateStore",
@@ -51,9 +50,7 @@ __all__ = [
     "parse_project_aliases",
     "parse_project_titles",
     "parse_repos",
-    "parse_wrapper_sources",
     "preflight_state_file",
-    "resolve_source",
     "validate_card_id",
     "validate_submit_fields",
 ]
@@ -69,7 +66,6 @@ MAX_STATE_BYTES = 1_048_576
 KILL_GRACE_SECONDS = 5.0
 DEFAULT_TIMEOUT_SECONDS = 60.0
 STATE_VERSION = 1
-PREFERRED_SOURCES = ("grokbot", "grok")
 
 TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,47}$")
 PUBLIC_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:._-]{0,63}$")
@@ -209,29 +205,6 @@ def parse_repos(raw: Optional[str]) -> Dict[str, str]:
             continue
         out[repo_id] = path
     return out
-
-
-def parse_wrapper_sources(raw: Optional[str]) -> Tuple[str, ...]:
-    """Operator-declared sources the installed wrapper actually accepts.
-
-    Only ``grokbot`` and ``grok`` may be listed. Telegram/karen/codex are
-    dropped so a client or misconfigured env cannot auto-route around Codex.
-    """
-    out: List[str] = []
-    for part in (raw or "").split(","):
-        item = part.strip().lower()
-        if item in PREFERRED_SOURCES and item not in out:
-            out.append(item)
-    return tuple(out)
-
-
-def resolve_source(wrapper_sources: Sequence[str]) -> Optional[str]:
-    """Pick grokbot, then grok, only when the wrapper allowlist includes it."""
-    allowed = set(wrapper_sources)
-    for candidate in PREFERRED_SOURCES:
-        if candidate in allowed:
-            return candidate
-    return None
 
 
 def _clean_text(text: str) -> str:
@@ -620,7 +593,6 @@ class LaneService:
         projects: Optional[Sequence[str]] = None,
         project_titles: Optional[Mapping[str, str]] = None,
         repos: Optional[Mapping[str, str]] = None,
-        wrapper_sources: Optional[Sequence[str]] = None,
         timeout_seconds: object = DEFAULT_TIMEOUT_SECONDS,
         state_file: Optional[str] = None,
         runner: Optional[Callable] = None,
@@ -630,7 +602,6 @@ class LaneService:
         self.projects = list(projects or [])
         self.project_titles = dict(project_titles or {})
         self.repos = dict(repos or {})
-        self.wrapper_sources = tuple(wrapper_sources or ())
         try:
             timeout = float(timeout_seconds)  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -718,9 +689,6 @@ class LaneService:
             "--body",
             _worker_body(objective, acceptance),
         ]
-        source = resolve_source(self.wrapper_sources)
-        if source is not None:
-            argv.extend(["--source", source])
         return argv
 
     def _show_argv(self, binary: Path, card_id: str) -> List[str]:
@@ -741,11 +709,7 @@ class LaneService:
         for banned in ("publish", "push", "merge", "deploy"):
             if banned in argv[1:]:
                 return "wrapper_output"
-        if "--source" in argv:
-            idx = argv.index("--source")
-            if idx + 1 >= len(argv) or argv[idx + 1] not in PREFERRED_SOURCES:
-                return "wrapper_output"
-        if "--request" in argv:
+        if "--source" in argv or "--request" in argv:
             return "wrapper_output"
         return None
 

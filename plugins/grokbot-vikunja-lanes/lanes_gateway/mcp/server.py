@@ -40,7 +40,6 @@ def build_lanes_server(
         projects=config.project_aliases,
         project_titles=config.project_titles,
         repos=config.repos,
-        wrapper_sources=config.wrapper_sources,
         timeout_seconds=config.lanes_timeout_seconds,
         state_file=config.state_file,
     )

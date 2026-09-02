@@ -36,9 +36,8 @@ as an MCP bearer token.
 - Affirmative `push`, `merge`, `deploy`, or `publish` demands are
   refused. Direct negative guardrails such as "no push, merge or deploy"
   stay allowed.
-- No client lane override is accepted. `--source grokbot` or `--source
-  grok` is added only when the operator declares that the installed
-  wrapper accepts those values. Codex remains the orchestrator.
+- No client lane override is accepted. Worker argv never includes
+  `--source`, `--request`, or `--lane`. Codex remains the orchestrator.
 - An identical retry is replayed from the state file without relaunching
   `open` or `worker`.
 

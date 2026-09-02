@@ -26,9 +26,8 @@ gateway process environment.
 
 `lane_submit` maps an allowlisted alias and repo id, preflights a durable
 state file, then runs `planka-build open` followed by `planka-build
-worker`. `--source grokbot` or `--source grok` is added only when the
-operator declares that the installed wrapper accepts those values. No
-`--lane` or `--request` is ever sent. Codex remains the orchestrator.
+worker`. Worker argv never includes `--source`, `--request`, or `--lane`.
+Codex remains the orchestrator.
 
 `lane_status` calls only `planka-build show --card-id <validated>` and
 returns card, status, judge, worker, lane, and QA after redaction.

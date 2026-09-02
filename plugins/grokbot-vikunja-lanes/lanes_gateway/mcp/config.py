@@ -9,9 +9,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional
 
-from ..lanes import parse_project_aliases, parse_project_titles, parse_repos, parse_wrapper_sources
+from ..lanes import parse_project_aliases, parse_project_titles, parse_repos
 from .security import MIN_SECRET_LEN
 
 __all__ = [
@@ -122,7 +122,6 @@ class GatewayConfig:
     project_aliases: List[str] = field(default_factory=list)
     project_titles: Dict[str, str] = field(default_factory=dict)
     repos: Dict[str, str] = field(default_factory=dict)
-    wrapper_sources: Tuple[str, ...] = ()
     state_file: Optional[str] = None
     lanes_timeout_seconds: float = 60.0
 
@@ -194,7 +193,6 @@ def load_config(
     cfg.project_aliases = parse_project_aliases(env.get("GROKBOT_LANES_PROJECTS"))
     cfg.project_titles = parse_project_titles(env.get("GROKBOT_LANES_PROJECT_TITLES"))
     cfg.repos = parse_repos(env.get("GROKBOT_LANES_REPOS"))
-    cfg.wrapper_sources = parse_wrapper_sources(env.get("GROKBOT_LANES_WRAPPER_SOURCES"))
     raw_state = (env.get("GROKBOT_LANES_STATE_FILE") or "").strip()
     cfg.state_file = raw_state if raw_state.startswith("/") else None
     cfg.lanes_timeout_seconds = _float_env(

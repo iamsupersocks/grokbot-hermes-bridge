@@ -1,7 +1,6 @@
 ---
 name: grokbot-vikunja-lanes
 description: Submit and inspect operator-owned Vikunja lanes through the bundled MCP plugin and return the redacted result without inventing cockpit state.
-when-to-use: The user asks to open a Vikunja lane, submit a bounded build request, or check a card status.
 ---
 
 # Vikunja lanes

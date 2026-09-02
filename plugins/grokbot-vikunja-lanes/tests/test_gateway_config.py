@@ -66,7 +66,7 @@ class GatewayConfigTests(unittest.TestCase):
         self.assertEqual(cfg.project_titles, {"labx": "LabX Platform"})
         self.assertEqual(cfg.repos, {"example-repo": "/absolute/path/to/example-repo"})
         self.assertEqual(cfg.state_file, "/protected/path/lanes-state.json")
-        self.assertEqual(cfg.wrapper_sources, ("grokbot",))
+        self.assertFalse(hasattr(cfg, "wrapper_sources"))
 
     def test_relative_state_and_binary_are_dropped(self) -> None:
         cfg = load_config(

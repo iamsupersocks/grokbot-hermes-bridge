@@ -18,9 +18,7 @@ from lanes_gateway.lanes import (
     parse_project_aliases,
     parse_project_titles,
     parse_repos,
-    parse_wrapper_sources,
     preflight_state_file,
-    resolve_source,
     validate_card_id,
     validate_submit_fields,
 )
@@ -50,14 +48,13 @@ def _state_file(root: Path) -> str:
     return str(root.resolve() / "lanes-state.json")
 
 
-def _service(root: Path, runner, *, state_file: str | None = "auto", wrapper_sources=()) -> LaneService:
+def _service(root: Path, runner, *, state_file: str | None = "auto") -> LaneService:
     repo = _git_repo(root)
     binary = _wrapper_bin(root)
     return LaneService(
         cockpit_bin=str(binary),
         projects=[PROJECT],
         repos={REPO_ID: str(repo)},
-        wrapper_sources=wrapper_sources,
         runner=runner,
         state_file=_state_file(root) if state_file == "auto" else state_file,
     )
@@ -225,12 +222,6 @@ class ConfigParseTests(unittest.TestCase):
         titles = parse_project_titles("labx=" + ("A" * (MAX_PROJECT_TITLE_LEN + 1)))
         self.assertEqual(titles, {})
 
-    def test_wrapper_sources_keep_only_grokbot_or_grok(self) -> None:
-        self.assertEqual(parse_wrapper_sources("grokbot,telegram,karen,codex,grok"), ("grokbot", "grok"))
-        self.assertEqual(resolve_source(("grok",)), "grok")
-        self.assertEqual(resolve_source(("grokbot", "grok")), "grokbot")
-        self.assertIsNone(resolve_source(()))
-
     def test_doctor_repo_accepts_git_dir_and_refuses_nongit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -246,7 +237,7 @@ class SubmitTests(unittest.TestCase):
     def test_success_redacts_paths_and_caps_json(self) -> None:
         wrapper = FakeWrapper()
         with tempfile.TemporaryDirectory() as tmp:
-            service = _service(Path(tmp), wrapper, wrapper_sources=("grokbot",))
+            service = _service(Path(tmp), wrapper)
             result = _submit(service)
         self.assertTrue(result["ok"])
         self.assertEqual(result["card"], "vikunja:9")
@@ -260,29 +251,22 @@ class SubmitTests(unittest.TestCase):
             self.assertNotIn("push", call)
             self.assertNotIn("deploy", call)
             self.assertNotIn("--lane", call)
+            self.assertNotIn("--source", call)
             self.assertNotIn("--request", call)
 
     def test_fixed_open_and_worker_argv(self) -> None:
         wrapper = FakeWrapper()
         with tempfile.TemporaryDirectory() as tmp:
-            service = _service(Path(tmp), wrapper, wrapper_sources=("grokbot",))
+            service = _service(Path(tmp), wrapper)
             _submit(service)
         self.assertEqual([call[1] for call in wrapper.calls], ["open", "worker"])
         open_argv, worker_argv = wrapper.calls
         self.assertEqual(Path(open_argv[0]).name, COCKPIT_BASENAME)
         self.assertEqual(open_argv[1], "open")
         self.assertEqual(worker_argv[1], "worker")
-        self.assertIn("--source", worker_argv)
-        self.assertEqual(worker_argv[worker_argv.index("--source") + 1], "grokbot")
-        self.assertNotIn("--lane", worker_argv)
-
-    def test_source_omitted_when_wrapper_does_not_allow_grokbot_or_grok(self) -> None:
-        wrapper = FakeWrapper()
-        with tempfile.TemporaryDirectory() as tmp:
-            service = _service(Path(tmp), wrapper, wrapper_sources=())
-            _submit(service)
-        worker_argv = wrapper.calls[1]
         self.assertNotIn("--source", worker_argv)
+        self.assertNotIn("--request", worker_argv)
+        self.assertNotIn("--lane", worker_argv)
         self.assertNotIn("telegram", worker_argv)
         self.assertNotIn("karen", worker_argv)
 
@@ -620,10 +604,13 @@ class StatusTests(unittest.TestCase):
 class DocsTests(unittest.TestCase):
     def test_docs_name_the_two_tools(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        for name in ("README.md", "ARCHITECTURE.md", "skills/grokbot-vikunja-lanes/SKILL.md"):
+        for name in ("README.md", "ARCHITECTURE.md", "skills/grokbot-vikunja-lanes/SKILL.md", "examples/env.example"):
             text = (root / name).read_text(encoding="utf-8")
-            self.assertIn("lane_submit", text)
-            self.assertIn("lane_status", text)
+            if name != "examples/env.example":
+                self.assertIn("lane_submit", text)
+                self.assertIn("lane_status", text)
+            self.assertNotIn("GROKBOT_LANES_WRAPPER_SOURCES", text)
+            self.assertNotIn("when-to-use", text)
 
 
 if __name__ == "__main__":
